@@ -1032,6 +1032,10 @@ If your app must seal something, harden it:
 * **Require agreement across separate attempts**, spread in time, rather than
   acting on one walk. One `Absent` is a data point; the same `Absent` on three
   runs over an hour is evidence.
+  Spread them by minutes, not seconds: since freenet/freenet-core#6807 a node
+  may answer a repeated GET for a key it recently found missing with that
+  cached `NotFound`, without searching again. Two attempts inside that window
+  are one observation, not two.
 * **Require a connectivity witness** — a GET for something you know exists
   succeeding in the same window — before trusting a negative at all.
 * **Never let a single all-`Absent` walk trigger an irreversible write.**
