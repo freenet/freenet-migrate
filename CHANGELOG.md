@@ -2,17 +2,23 @@
 
 ## Unreleased
 
+Both fixes concern the legacy, generation-keyed `import_secrets_once`. No app is
+known to use it. No signature changes.
+
 * **Fixed: `import_secrets_once` could import an older export after a newer
   one.** It looked for newer completed imports by listing its own markers, which a
-  node never lists, so on a real node `ImportOutcome::StaleGeneration` was never
-  returned. It now looks up each generation between the export's and
-  `successor_generation` by key, one `has_secret` call apiece, so number
-  generations in sequence rather than by date. No signature change.
-  `migrate_delegate_secrets` and the journaled walk do not use this path.
-* **Docs: `SecretStoreIo` honors a legacy `import_secrets_once` marker for its own
-  generation only**, which is all it ever did on a node. Under the snapshot
-  policies the walk still supersedes every older generation, provided the
-  imported one is in the lineage.
+  node does not list, so `ImportOutcome::StaleGeneration` was never returned there.
+  It now looks up each generation between the export's and `successor_generation`
+  by key, one `has_secret` call apiece, so number generations in sequence rather
+  than by date, and do not pass `u32::MAX` as a ceiling.
+* **Fixed: under the two `NewestSnapshotWins` policies, `SecretStoreIo` ignored
+  `import_secrets_once` markers on a node**, for the same reason, so a walk could
+  import a generation again that was already imported that way, and bring back
+  secrets deleted since. It now honors a marker for its own generation, as it
+  already did under `UnionAllGenerations`, and the walk then supersedes every older
+  one. The imported generation must be in the lineage: on a store that does list
+  markers, one missing from the lineage used to seal older generations, and no
+  longer does.
 * `SecretStore::list_secrets` now documents that a node leaves this crate's
   markers out.
 

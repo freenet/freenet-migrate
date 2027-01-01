@@ -986,6 +986,9 @@ mod tests {
     struct MemStore {
         data: BTreeMap<Vec<u8>, Vec<u8>>,
         fail_keys: BTreeSet<Vec<u8>>,
+        /// List this crate's markers too, unlike a current node: for tests that the
+        /// export drops a marker by itself, whatever the host lists.
+        lists_markers: bool,
     }
 
     impl MemStore {
@@ -1003,7 +1006,8 @@ mod tests {
             // the prefix (freenet-core `SecretsStore::list_secret_keys`).
             self.data
                 .keys()
-                .filter(|k| !k.starts_with(b"\0freenet-migrate/") && k.starts_with(prefix))
+                .filter(|k| self.lists_markers || !k.starts_with(b"\0freenet-migrate/"))
+                .filter(|k| k.starts_with(prefix))
                 .cloned()
                 .collect()
         }
@@ -1219,6 +1223,7 @@ mod tests {
     fn export_filters_reserved_markers() {
         // A leftover marker in the store must never appear in an export.
         let mut store = v1_store();
+        store.lists_markers = true;
         store.set_secret(&done_marker(1), b"1");
         let origin = MessageOrigin::WebApp(ContractInstanceId::new([7u8; 32]));
         let msgs = handle_export_request(
@@ -1709,6 +1714,7 @@ mod tests {
         // A pred-* marker left in a delegate's store must never be exported (it
         // is under the reserved MARKER_NS like the generation markers).
         let mut store = v1_store();
+        store.lists_markers = true;
         store.set_secret(&pred_done_marker(&dk(7)), b"1");
         let origin = MessageOrigin::WebApp(ContractInstanceId::new([7u8; 32]));
         let msgs = handle_export_request(
