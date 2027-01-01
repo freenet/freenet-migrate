@@ -660,7 +660,8 @@ let out = handle_export_request(
 // v2 delegate (new WASM): import once. The high-level entry point drives the
 // delegate-key-keyed `import_predecessor_secrets_once` (seam-safe — a node copy
 // writes the same marker). `import_secrets_once` below is the lower-level
-// generation-keyed primitive, for a single-generation app-side round-trip.
+// generation-keyed primitive, for a single-generation app-side round-trip. Number
+// generations in sequence: it looks up every one between the two, one by one.
 match import_secrets_once(&mut ctx, &exported, successor_generation)? {
     ImportOutcome::Imported { imported, skipped, .. } => { /* wrote `imported` */ }
     ImportOutcome::AlreadyMigrated { .. }             => { /* no-op */ }

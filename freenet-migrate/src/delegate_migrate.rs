@@ -197,9 +197,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use freenet_stdlib::prelude::{CodeHash, DelegateKey};
 
 use crate::delegate::{
-    is_marker, legacy_generation_migrated, legacy_generation_migrated_exact, pred_done_marker,
-    pred_wip_marker, SecretPair, SecretStore, PRED_DONE_MARKER_VALUE_DATA,
-    PRED_DONE_MARKER_VALUE_EMPTY,
+    is_marker, legacy_generation_migrated, pred_done_marker, pred_wip_marker, SecretPair,
+    SecretStore, PRED_DONE_MARKER_VALUE_DATA, PRED_DONE_MARKER_VALUE_EMPTY,
 };
 use crate::driver::RollbackRiskAck;
 use crate::journal::{
@@ -688,7 +687,8 @@ pub enum MigrationMarker {
 pub enum LegacyBridge {
     /// `NewestSnapshotWins`: a legacy marker at **or above** this generation seals
     /// it (a newer legacy snapshot is authoritative, so the conservative seal is
-    /// correct).
+    /// correct). A writer that cannot find a marker above this generation may answer
+    /// for the exact one, as [`SecretStoreIo`] does.
     AtOrAboveGeneration,
     /// `UnionAllGenerations`: only a legacy marker for the **exact** generation
     /// seals it. A generation *below* the newest legacy marker was barred by the
@@ -1025,6 +1025,16 @@ impl NoCrossEntryInvariantsAck {
 /// **Only sound when no stored entry is derived from the others** — hence the
 /// [`NoCrossEntryInvariantsAck`] in the constructor. See the module docs.
 ///
+/// # Legacy markers
+///
+/// A legacy generation-keyed marker ([`crate::import_secrets_once`]) seals only its
+/// own generation here, even under [`LegacyBridge::AtOrAboveGeneration`]: a node
+/// never lists markers, so this writer cannot search for one above the generation
+/// it is asked about. Older generations are still not imported under the snapshot
+/// policies, because the walk reads the newest first and stops at the sealed one.
+/// That needs the sealed generation to be in the lineage, so never drop a
+/// generation from it that a legacy import may have completed.
+///
 /// # Unbounded-retry limit
 ///
 /// [`SecretStore::set_secret`] reports only `bool`, so this writer cannot tell a
@@ -1077,16 +1087,10 @@ impl<S: SecretStore + ?Sized> SuccessorSecretsIo for SecretStoreIo<'_, S> {
             Some(MigrationMarker::Done {
                 had_data: value != PRED_DONE_MARKER_VALUE_EMPTY,
             })
-        } else if match query.legacy_bridge {
+        } else if legacy_generation_migrated(self.store, query.generation) {
             // Defensive P1#3 bridge: honor a store a prior generation-keyed
-            // migration already wrote to.
-            LegacyBridge::AtOrAboveGeneration => {
-                legacy_generation_migrated(self.store, query.generation)
-            }
-            LegacyBridge::ExactGenerationOnly => {
-                legacy_generation_migrated_exact(self.store, query.generation)
-            }
-        } {
+            // migration already wrote to. Both `LegacyBridge` variants read the
+            // exact marker here (see "Legacy markers" on `SecretStoreIo`).
             Some(MigrationMarker::Done { had_data: true })
         } else {
             self.store
@@ -3476,6 +3480,10 @@ mod tests {
         /// `set_secret` fails (stores nothing) for keys in this set, modelling a
         /// storage write error for the two-phase / Incomplete tests.
         fail_keys: BTreeSet<Vec<u8>>,
+        /// [`store_io`] honors [`LegacyBridge::AtOrAboveGeneration`] in full, as a
+        /// custom writer that can search its own markers may. [`SecretStoreIo`]
+        /// cannot, so the driver's handling of such a seal is tested this way.
+        seals_at_or_above: bool,
     }
     impl MemStore {
         fn fail_writes_to(&mut self, key: &[u8]) {
@@ -3487,9 +3495,11 @@ mod tests {
     }
     impl SecretStore for MemStore {
         fn list_secrets(&self, prefix: &[u8]) -> Vec<Vec<u8>> {
+            // As a node does: its marker namespace is never enumerated, whatever
+            // the prefix (freenet-core `SecretsStore::list_secret_keys`).
             self.data
                 .keys()
-                .filter(|k| k.starts_with(prefix))
+                .filter(|k| !k.starts_with(b"\0freenet-migrate/") && k.starts_with(prefix))
                 .cloned()
                 .collect()
         }
@@ -3657,11 +3667,56 @@ mod tests {
 
     /// The raw-pair successor writer over the in-memory store — the pre-0.5.0
     /// behaviour, and the writer an app with no cross-entry invariants uses.
-    fn store_io(store: &mut MemStore) -> SecretStoreIo<'_, MemStore> {
-        SecretStoreIo::new(
+    fn store_io(store: &mut MemStore) -> StoreIo<'_> {
+        StoreIo(SecretStoreIo::new(
             store,
             NoCrossEntryInvariantsAck::i_certify_these_secrets_have_no_cross_entry_invariants(),
-        )
+        ))
+    }
+
+    /// [`SecretStoreIo`] unchanged, unless the store asks for
+    /// [`MemStore::seals_at_or_above`].
+    struct StoreIo<'a>(SecretStoreIo<'a, MemStore>);
+    impl SuccessorSecretsIo for StoreIo<'_> {
+        type Error = SecretStoreWriteFailed;
+        async fn migration_marker(
+            &mut self,
+            q: &MarkerQuery<'_>,
+        ) -> Result<Option<MigrationMarker>, Self::Error> {
+            let marker = self.0.migration_marker(q).await?;
+            let store = &*self.0.store;
+            let sealed_above = store.seals_at_or_above
+                && q.legacy_bridge == LegacyBridge::AtOrAboveGeneration
+                && !matches!(marker, Some(MigrationMarker::Done { .. }))
+                && !crate::delegate::empty_seal_contradicted(store, q.predecessor)
+                && (q.generation..=q.generation + 10).any(|g| store.has_secret(&done_marker(g)));
+            Ok(if sealed_above {
+                Some(MigrationMarker::Done { had_data: true })
+            } else {
+                marker
+            })
+        }
+        async fn record_marker(
+            &mut self,
+            p: &DelegateKey,
+            marker: MigrationMarker,
+        ) -> Result<(), Self::Error> {
+            self.0.record_marker(p, marker).await
+        }
+        async fn write_secret(&mut self, i: &RecoveredSecret<'_>) -> ItemWrite<Self::Error> {
+            self.0.write_secret(i).await
+        }
+    }
+    impl JournaledSuccessorIo for StoreIo<'_> {
+        async fn load_journal(&mut self) -> Result<Option<Vec<u8>>, Self::Error> {
+            self.0.load_journal().await
+        }
+        async fn store_journal(&mut self, journal: &[u8]) -> Result<(), Self::Error> {
+            self.0.store_journal(journal).await
+        }
+        fn journal_key(&self) -> &[u8] {
+            MIGRATION_JOURNAL_KEY
+        }
     }
 
     fn ack() -> MigrationAuthorization {
@@ -3873,7 +3928,7 @@ mod tests {
             }
         ));
         assert_eq!(store.get_secret(b"k").unwrap(), b"v");
-        let n_after_first = store.list_secrets(b"").len();
+        let n_after_first = store.data.len();
 
         // Re-run (fresh io that would re-import if asked): must be a no-op.
         let second = {
@@ -3891,7 +3946,7 @@ mod tests {
             PredecessorMigration::AlreadyMigrated { .. }
         ));
         assert_eq!(store.get_secret(b"k").unwrap(), b"v", "value not clobbered");
-        assert_eq!(store.list_secrets(b"").len(), n_after_first, "no new keys");
+        assert_eq!(store.data.len(), n_after_first, "no new keys");
     }
 
     #[test]
@@ -5052,7 +5107,10 @@ mod tests {
         // `import_secrets_once` migration), the delegate-key path defensively
         // treats predecessors it covers as AlreadyMigrated and does not re-import.
         let covered = entry(3, 3);
-        let mut store = MemStore::default();
+        let mut store = MemStore {
+            seals_at_or_above: true,
+            ..Default::default()
+        };
         store.set_secret(&done_marker(5), b"1"); // legacy migration up to gen 5
         let mut io = MockIo::default().executable_with(&key_of(&covered), &[(b"x", b"y")]);
         let report = block_on(migrate_delegate_secrets(
@@ -5071,6 +5129,69 @@ mod tests {
             "a legacy-covered predecessor must not be re-probed/imported"
         );
         assert!(store.get_secret(b"x").is_none());
+    }
+
+    /// The same through the shipped [`SecretStoreIo`] alone, on a store that hides
+    /// its markers as a node does: a legacy import of g5 is honored, and g3, which
+    /// it barred, is superseded rather than imported over g5's data. Both entry
+    /// points, both snapshot policies.
+    #[test]
+    fn a_legacy_import_bars_older_generations_on_a_store_that_hides_markers() {
+        let (g3, g5) = (entry(3, 3), entry(5, 5));
+        for (lineage, journal, continue_on) in [
+            ([g3, g5], false, false),
+            ([g5, g3], false, true),
+            ([g3, g5], true, false),
+            ([g5, g3], true, true),
+        ] {
+            let policy = || {
+                if continue_on {
+                    continue_past()
+                } else {
+                    newest()
+                }
+            };
+            let case = format!("journal {journal}, continue past {continue_on}");
+            let mut store = MemStore::default();
+            store.set_secret(&done_marker(5), b"1");
+            assert!(store.list_secrets(b"").is_empty(), "markers are hidden");
+            let mut io = MockIo::default()
+                .executable_with(&key_of(&g3), &[(b"old", b"3")])
+                .executable_with(&key_of(&g5), &[(b"new", b"5")]);
+            let report = if journal {
+                let run = journaled(&mut store, &mut io, &lineage, policy());
+                assert!(complete(&run), "{case}: {:?}", run.status);
+                assert_eq!(
+                    state_of(&store, &g3),
+                    JournalState::Resolved(JournalResolution::SupersededByAuthoritative),
+                    "{case}"
+                );
+                run.report
+            } else {
+                block_on(migrate_delegate_secrets(
+                    &mut store_io(&mut store),
+                    &mut io,
+                    &lineage,
+                    ack(),
+                    policy(),
+                ))
+            };
+            assert!(
+                matches!(
+                    report.predecessors[..],
+                    [
+                        PredecessorMigration::AlreadyMigrated { generation: 5, .. },
+                        PredecessorMigration::Superseded { generation: 3, .. },
+                    ]
+                ),
+                "{case}: {report:?}"
+            );
+            assert!(io.probed.is_empty(), "{case}: nothing is asked again");
+            assert!(
+                !store.has_secret(b"old") && !store.has_secret(b"new"),
+                "{case}"
+            );
+        }
     }
 
     // ---- io errors captured as report rows (P1#4) ----------------------------
@@ -6875,7 +6996,7 @@ mod tests {
                 revision: 0,
             }
         }
-        fn raw(&mut self) -> SecretStoreIo<'_, MemStore> {
+        fn raw(&mut self) -> StoreIo<'_> {
             store_io(&mut self.store)
         }
         fn run(
@@ -10475,7 +10596,10 @@ mod tests {
     fn r6s_a_legacy_nsw_resolution_then_union_switch_imports_the_barred_generation() {
         let (g3, g5) = (entry(3, 3), entry(5, 5));
         let lineage = [g3, g5];
-        let mut store = MemStore::default();
+        let mut store = MemStore {
+            seals_at_or_above: true,
+            ..Default::default()
+        };
         store.set_secret(&done_marker(5), b"1");
         block_on(begin_migration_journal(
             &mut store_io(&mut store),
@@ -11185,6 +11309,7 @@ mod tests {
         let mut store = MemStore::default();
         // A journal already exists (begun before the legacy marker was visible).
         put_journal(&mut store, &MigrationJournal::new_pending(&lineage));
+        store.seals_at_or_above = true;
         store.set_secret(&done_marker(5), b"1");
         let mut io = MockIo::default()
             .executable_with(&key_of(&g3), &[(b"room:3", b"3")])
@@ -11371,7 +11496,10 @@ mod tests {
     fn r7_a_legacy_exact_marker_journals_imported_not_superseded() {
         let (g2, g3) = (entry(2, 2), entry(3, 3));
         let lineage = [g2, g3];
-        let mut store = MemStore::default();
+        let mut store = MemStore {
+            seals_at_or_above: true,
+            ..Default::default()
+        };
         store.set_secret(&done_marker(3), b"1");
         block_on(begin_migration_journal(
             &mut store_io(&mut store),
@@ -11394,7 +11522,10 @@ mod tests {
     fn r7_legacy_bridge_under_continue_past() {
         let (g3, g5) = (entry(3, 3), entry(5, 5));
         let lineage = [g3, g5];
-        let mut store = MemStore::default();
+        let mut store = MemStore {
+            seals_at_or_above: true,
+            ..Default::default()
+        };
         store.set_secret(&done_marker(5), b"1");
         block_on(begin_migration_journal(
             &mut store_io(&mut store),
@@ -11462,6 +11593,7 @@ mod tests {
         let mut w = FailExact {
             store: MemStore::default(),
         };
+        w.store.seals_at_or_above = true;
         w.store.set_secret(&done_marker(5), b"1");
         // Starting the journal cannot tell a superseded generation from a hidden
         // import in progress without that read: it fails closed, storing nothing.
@@ -11550,7 +11682,10 @@ mod tests {
         let g3 = entry(3, 3);
         let k3 = key_of(&g3);
         let lineage = [g3];
-        let mut store = MemStore::default();
+        let mut store = MemStore {
+            seals_at_or_above: true,
+            ..Default::default()
+        };
         store.set_secret(&done_marker(5), b"1");
         block_on(begin_migration_journal(
             &mut store_io(&mut store),
@@ -11723,7 +11858,10 @@ mod tests {
     fn r8_an_empty_wip_behind_a_legacy_seal_is_superseded_not_started() {
         let (g3, g4) = (entry(3, 3), entry(4, 4));
         let lineage = [g3, g4];
-        let mut store = MemStore::default();
+        let mut store = MemStore {
+            seals_at_or_above: true,
+            ..Default::default()
+        };
         store.set_secret(&done_marker(5), b"1");
         store.set_secret(&pred_wip_marker(&key_of(&g3)), PRED_DONE_MARKER_VALUE_EMPTY);
         block_on(begin_migration_journal(
@@ -11743,7 +11881,10 @@ mod tests {
     fn r8_an_app_flag_behind_a_seal_one_generation_up_is_refused() {
         let g3 = entry(3, 3);
         let k3 = key_of(&g3);
-        let mut store = MemStore::default();
+        let mut store = MemStore {
+            seals_at_or_above: true,
+            ..Default::default()
+        };
         store.set_secret(&done_marker(4), b"1");
         block_on(begin_migration_journal(
             &mut store_io(&mut store),
@@ -12402,7 +12543,10 @@ mod tests {
     fn r9_p7_typed_refusal_for_a_legacy_seal() {
         let g3 = entry(3, 3);
         let k3 = key_of(&g3);
-        let mut store = MemStore::default();
+        let mut store = MemStore {
+            seals_at_or_above: true,
+            ..Default::default()
+        };
         store.set_secret(&done_marker(5), b"1");
         block_on(begin_migration_journal(
             &mut store_io(&mut store),
@@ -12548,7 +12692,10 @@ mod tests {
     #[test]
     fn r9_p11_the_reopen_loop_sees_through_a_legacy_seal() {
         let g3 = entry(3, 3);
-        let mut store = MemStore::default();
+        let mut store = MemStore {
+            seals_at_or_above: true,
+            ..Default::default()
+        };
         store.set_secret(&done_marker(5), b"1");
         block_on(begin_migration_journal(
             &mut store_io(&mut store),
@@ -12655,6 +12802,7 @@ mod tests {
             fail_exact: false,
             skip_exact: 1,
         };
+        w.store.seals_at_or_above = true;
         w.store.set_secret(&done_marker(5), b"1");
         block_on(begin_migration_journal(&mut w, &[g3], &newest())).expect("begin");
         w.fail_exact = true;
@@ -12682,6 +12830,7 @@ mod tests {
             fail_exact: false,
             skip_exact: 0,
         };
+        w.store.seals_at_or_above = true;
         w.store.set_secret(&done_marker(5), b"1");
         block_on(begin_migration_journal(&mut w, &[g3], &newest())).expect("begin");
         w.fail_exact = true;
@@ -13050,6 +13199,7 @@ mod tests {
         j.record(&k3, 3, RunOutcome::Resolved(JournalResolution::NoData));
         store.set_secret(MIGRATION_JOURNAL_KEY, &j.encode());
         store.set_secret(&pred_wip_marker(&k3), PRED_DONE_MARKER_VALUE_DATA);
+        store.seals_at_or_above = true;
         store.set_secret(&done_marker(5), b"1");
         store.set_secret(b"g3:a", b"A");
         // The start's exact read fails once; the later ones succeed.
@@ -13752,6 +13902,7 @@ mod tests {
             &newest(),
         ))
         .expect("begin");
+        store.seals_at_or_above = true;
         store.set_secret(&done_marker(5), b"1");
         let mut f = FirstExactFails {
             store,
@@ -13920,6 +14071,7 @@ mod tests {
         ))
         .expect("begin");
         store.set_secret(&pred_wip_marker(&key_of(&g3)), PRED_DONE_MARKER_VALUE_DATA);
+        store.seals_at_or_above = true;
         store.set_secret(&done_marker(5), b"1");
         assert!(matches!(
             r12_flag(&mut store, &[g3], &key_of(&g3), &newest()),
@@ -14504,6 +14656,7 @@ mod tests {
                 ))
                 .expect("begin");
                 // The journal missed the seal (written after `begin`, or its store failed).
+                store.seals_at_or_above = true;
                 store.set_secret(&done_marker(seal_gen), b"1");
                 let before = store.data.clone();
                 let r = r12_flag(&mut store, &lineage, &k, &make());
@@ -14600,6 +14753,7 @@ mod tests {
                 &make(),
             ))
             .expect("begin");
+            store.seals_at_or_above = true;
             store.set_secret(&done_marker(5), b"1");
             let before = store.data.clone();
             for g in [g4, g3] {
