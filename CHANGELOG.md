@@ -1,9 +1,24 @@
 # Changelog
 
-## Unreleased
+## freenet-migrate (unreleased)
 
-Both fixes concern the legacy, generation-keyed `import_secrets_once`. No app is
-known to use it. No signature changes.
+* **Fixed: another session's "nothing here" could erase a reopened rejection.**
+  When a higher `import_revision` reopened a predecessor whose items had been
+  permanently rejected, a journal merge let a `NoData` or
+  `SupersededByAuthoritative` resolution from another session replace the
+  reopened entry. Its counts were lost, the rejected items were never asked for
+  again, and the journal could read `Complete { rejected_items: 0 }`. A pending
+  entry that kept a count of items seen or rejected now stays pending, as one
+  whose import `Started` already did. This completes #48, which fixed the same
+  belief in the walk; both now share one rule. It can only happen once an app
+  raises `import_revision`: take this release before the first raise, since a
+  session still on an older release merges by the old rule. One consequence: a
+  reopened rejection that a snapshot policy then supersedes stays pending even
+  if its in-progress marker was lost (with the marker it already did, #39), and
+  then `interrupted_import()` does not report it; `rejected_items()` does.
+
+The next two fixes concern the legacy, generation-keyed `import_secrets_once`. No
+app is known to use it. No signature changes.
 
 * **Fixed: `import_secrets_once` could import an older export after a newer
   one.** It looked for newer completed imports by listing its own markers, which a

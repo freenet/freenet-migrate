@@ -67,7 +67,7 @@
 //! | `AlreadyMigrated` only through a legacy marker for a NEWER generation (snapshot policies) | [`JournalResolution::SupersededByAuthoritative`] — or an import [`Started`](ImportFlag::Started) if this generation's own marker says one is under way |
 //! | `NoData` (it answered "nothing"), or `AlreadyMigrated` with an empty marker | [`JournalResolution::NoData`] — but an empty marker contradicted by a started import, or by a count the journal kept, is not believed: the predecessor is asked again |
 //! | `Incomplete` whose only blemish is permanently rejected items | [`JournalResolution::ImportedWithRejections`], stamped with the writer's [`import_revision`](JournaledSuccessorIo::import_revision) |
-//! | `Superseded` behind a resolved, data-bearing newer predecessor, under a `NewestSnapshotWins` policy | [`JournalResolution::SupersededByAuthoritative`] |
+//! | `Superseded` behind a resolved, data-bearing newer predecessor, under a `NewestSnapshotWins` policy | [`JournalResolution::SupersededByAuthoritative`] — but one whose import started, or a rejection a higher revision reopened, stays pending |
 //! | `Unresponsive` — silence, a timeout, a transport fault, **a definitive "not installed"**, or an empty export from a predecessor an earlier attempt saw data in | stays pending; `attempts + 1` |
 //! | `Incomplete` with a retryable failure, a withheld key, or a flush or marker fault | stays pending; `attempts + 1` |
 //! | `WriterUnavailable`, or `Superseded` behind an unresolved predecessor or under Union (not examined) | stays pending; attempts unchanged (a `JournalFlag` failure may still record the import as started: the predecessor did hold data) |
@@ -104,8 +104,9 @@
 //!   towards more of its data in the successor (`NoData` to `Imported`, say),
 //!   with one exception: an import STARTING from a predecessor resolved as not
 //!   in the successor (`NoData`, `SupersededByAuthoritative`) reopens it as an
-//!   import in progress. (A rejection a higher revision reopened is pending, not
-//!   resolved, so a concurrent stale session's `NoData` can still replace it.)
+//!   import in progress. A rejection a higher revision reopened is pending, but
+//!   its counts record that the predecessor held data, so another session's
+//!   `NoData` or `SupersededByAuthoritative` does not replace it.
 //!
 //! # Concurrency and failure
 //!
@@ -315,6 +316,17 @@ impl JournalState {
             items_seen: 0,
         }
     }
+
+    /// Whether this is a pending entry that records that the predecessor held
+    /// data: an import from it started, or a rejection a higher revision reopened
+    /// kept its counts. "Nothing" is then not believed, by the walk or a merge.
+    pub(crate) fn is_pending_after_data(self) -> bool {
+        matches!(
+            self,
+            JournalState::Pending { import, rejected, items_seen, .. }
+                if import == ImportFlag::Started || rejected > 0 || items_seen > 0
+        )
+    }
 }
 
 /// One journal entry.
@@ -388,8 +400,10 @@ impl JournalBinding {
 ///   `SupersededByAuthoritative`); between two rejection resolutions, the higher
 ///   import revision.
 /// * A resolution putting the data in the successor beats a pending entry. One
-///   that does not beats a pending entry unless an import from it
-///   [`Started`](ImportFlag::Started).
+///   that does not beats a pending entry unless that entry records that the
+///   predecessor held data: an import from it [`Started`](ImportFlag::Started),
+///   or it kept a count of items seen or rejected (a rejection a higher revision
+///   reopened).
 /// * Between two pending entries, the import flag is `Started` if either is,
 ///   attempts and rejection counts take the maximum, and the absent streak is
 ///   the newer observation's.
@@ -909,8 +923,9 @@ fn completeness_rank(r: JournalResolution) -> u8 {
 ///   the higher import revision; otherwise the older stands.
 /// * A resolution that puts the data in the successor beats a pending entry. One
 ///   that does not (`NoData`, `SupersededByAuthoritative`) beats a pending entry
-///   unless an import from it [`Started`](ImportFlag::Started): data was seen, so
-///   "nothing" is not believed and the entry stays pending.
+///   unless an import from it [`Started`](ImportFlag::Started) or it kept a count
+///   of items seen or rejected (a rejection a higher revision reopened): data was
+///   seen, so "nothing" is not believed and the entry stays pending.
 /// * Between two pending entries: the import flag is `Started` if either is,
 ///   attempts and rejection counts take the maximum, and the absent streak the
 ///   newer observation's (a silence resets it).
@@ -949,20 +964,16 @@ fn merge_states(older: JournalState, newer: JournalState) -> JournalState {
         (
             Resolved(r),
             p @ Pending {
-                import,
-                items_seen: seen,
-                ..
+                items_seen: seen, ..
             },
         )
         | (
             p @ Pending {
-                import,
-                items_seen: seen,
-                ..
+                items_seen: seen, ..
             },
             Resolved(r),
         ) => {
-            if !r.is_data_bearing() && import == ImportFlag::Started {
+            if !r.is_data_bearing() && p.is_pending_after_data() {
                 p
             } else if let JournalResolution::ImportedWithRejections {
                 rejected,

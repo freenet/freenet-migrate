@@ -791,8 +791,10 @@ an override that ignores the flag rather than one that resolves an entry.
 Nor does `interrupted_import()` cover a predecessor that has never answered: it
 may hold everything the user had, with nothing partially written. It shows as a
 pending entry with no import flag (`absent_streak` 0 if it was silent rather
-than "not installed"). Whether that blocks anything (a fresh install, say) is the
-app's rule to state, from the pending list. Inside the no-compare-and-swap window
+than "not installed"). So does a rejection reopened by a higher
+`import_revision`, until its retry starts; `items_seen` above 0 tells it apart.
+Whether that blocks anything (a fresh install, say) is the app's rule to state,
+from the pending list. Inside the no-compare-and-swap window
 between two sessions' journal stores, a stale session can also overwrite an
 app's flag: the stored journal can then say no import is under way over a
 partial copy, and if the predecessor had been resolved as holding nothing, it
