@@ -2592,14 +2592,10 @@ where
         }
     }
 
-    fn import_started(&self, predecessor: &DelegateKey) -> bool {
-        matches!(
-            self.journal.entry(predecessor).map(|e| e.state),
-            Some(JournalState::Pending {
-                import: crate::journal::ImportFlag::Started,
-                ..
-            })
-        )
+    fn known_data(&self, predecessor: &DelegateKey) -> bool {
+        self.journal
+            .entry(predecessor)
+            .is_some_and(|e| e.state.is_pending_after_data())
     }
 
     fn items_seen(&self, predecessor: &DelegateKey) -> u32 {
@@ -2859,10 +2855,11 @@ pub(crate) trait WalkObserver<W> {
     /// again.
     fn resolved_with_data(&self, predecessor: &DelegateKey) -> Option<JournalResolution>;
 
-    /// Whether an import from `predecessor` is already known to have started,
-    /// though no in-progress marker may say so (the app announced it, or a tab
-    /// died between the journal flag and the marker).
-    fn import_started(&self, predecessor: &DelegateKey) -> bool;
+    /// Whether a journal records that `predecessor` held data, though no marker
+    /// may say so: an import from it started (the app announced it, or a tab died
+    /// between the journal flag and the marker), or a rejection a higher revision
+    /// reopened kept its counts (its marker may be gone).
+    fn known_data(&self, predecessor: &DelegateKey) -> bool;
 
     /// The most items an earlier attempt that started an import from
     /// `predecessor` saw it export (`0` when unknown). An export with fewer is
@@ -2898,7 +2895,7 @@ impl<W> WalkObserver<W> for NoObserver {
         None
     }
 
-    fn import_started(&self, _predecessor: &DelegateKey) -> bool {
+    fn known_data(&self, _predecessor: &DelegateKey) -> bool {
         false
     }
 
@@ -3044,13 +3041,10 @@ where
                     continue;
                 }
             };
-            // A journal may know an import from this predecessor started where no
-            // marker says so. Then a `Done { had_data: false }` seal contradicts it
-            // and is not believed: the predecessor is asked again.
-            let journal_started = observer.import_started(&key);
-            // So is a count the journal kept from an import that saw items (a
-            // rejection a higher revision reopened, whose marker may be gone).
-            let known_data = journal_started || observer.items_seen(&key) > 0;
+            // A journal may know this predecessor held data where no marker says so.
+            // Then a `Done { had_data: false }` seal contradicts it and is not
+            // believed: the predecessor is asked again.
+            let known_data = observer.known_data(&key);
             match marker {
                 Some(MigrationMarker::Done { had_data }) if had_data || !known_data => {
                     if had_data {
@@ -15681,10 +15675,17 @@ mod tests {
 
     /// The same through a whole walk: this session is answered "nothing" while
     /// another session's rejection, which this build's higher revision reopens, is
-    /// stored. The migration must not read complete, and a later run imports the
-    /// item that was rejected.
+    /// stored. The migration must not read complete, and a later run asks again
+    /// (past the empty seal this one left) and imports the item that was rejected.
+    /// The rejection count alone is enough, for the walk as for the merge.
     #[test]
     fn an_empty_walk_does_not_erase_a_rejection_stored_by_another_session() {
+        for items_seen in [2, 0] {
+            an_empty_walk_keeps_a_rejection_that_saw(items_seen);
+        }
+    }
+
+    fn an_empty_walk_keeps_a_rejection_that_saw(items_seen: u32) {
         let g1 = entry(1, 1);
         let lineage = [g1];
         let k = key_of(&g1);
@@ -15696,7 +15697,7 @@ mod tests {
                 JournalResolution::ImportedWithRejections {
                     rejected: 1,
                     revision: 0,
-                    items_seen: 2,
+                    items_seen,
                 },
             )
             .encode(),
@@ -15708,7 +15709,7 @@ mod tests {
             .expect("stored");
         assert!(!status.is_complete(), "{status:?}");
         assert_eq!(status.rejected_items(), 1);
-        assert_eq!(pending_of(&w.store, &lineage)[0].items_seen, 2);
+        assert_eq!(pending_of(&w.store, &lineage)[0].items_seen, items_seen);
         let status = w
             .run(
                 &mut MockIo::default().executable_with(&k, &[(b"room:a", b"A"), (b"room:x", b"X")]),

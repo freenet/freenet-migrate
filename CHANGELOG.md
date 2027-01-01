@@ -10,10 +10,12 @@
   again, and the journal could read `Complete { rejected_items: 0 }`. A pending
   entry that kept a count of items seen or rejected now stays pending, as one
   whose import `Started` already did. This completes #48, which fixed the same
-  belief in the walk. It can only happen once an app raises `import_revision`:
-  take this release before, or with, the first raise. One consequence: a
+  belief in the walk; both now share one rule. It can only happen once an app
+  raises `import_revision`: take this release before the first raise, since a
+  session still on an older release merges by the old rule. One consequence: a
   reopened rejection that a snapshot policy then supersedes stays pending even
-  if its in-progress marker was lost (with the marker it already did, #39).
+  if its in-progress marker was lost (with the marker it already did, #39), and
+  then `interrupted_import()` does not report it; `rejected_items()` does.
 
 ## freenet-migrate 0.8.0 (2026-10-28)
 

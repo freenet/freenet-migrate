@@ -67,7 +67,7 @@
 //! | `AlreadyMigrated` only through a legacy marker for a NEWER generation (snapshot policies) | [`JournalResolution::SupersededByAuthoritative`] — or an import [`Started`](ImportFlag::Started) if this generation's own marker says one is under way |
 //! | `NoData` (it answered "nothing"), or `AlreadyMigrated` with an empty marker | [`JournalResolution::NoData`] — but an empty marker contradicted by a started import, or by a count the journal kept, is not believed: the predecessor is asked again |
 //! | `Incomplete` whose only blemish is permanently rejected items | [`JournalResolution::ImportedWithRejections`], stamped with the writer's [`import_revision`](JournaledSuccessorIo::import_revision) |
-//! | `Superseded` behind a resolved, data-bearing newer predecessor, under a `NewestSnapshotWins` policy | [`JournalResolution::SupersededByAuthoritative`] |
+//! | `Superseded` behind a resolved, data-bearing newer predecessor, under a `NewestSnapshotWins` policy | [`JournalResolution::SupersededByAuthoritative`] — but one whose import started, or a rejection a higher revision reopened, stays pending |
 //! | `Unresponsive` — silence, a timeout, a transport fault, **a definitive "not installed"**, or an empty export from a predecessor an earlier attempt saw data in | stays pending; `attempts + 1` |
 //! | `Incomplete` with a retryable failure, a withheld key, or a flush or marker fault | stays pending; `attempts + 1` |
 //! | `WriterUnavailable`, or `Superseded` behind an unresolved predecessor or under Union (not examined) | stays pending; attempts unchanged (a `JournalFlag` failure may still record the import as started: the predecessor did hold data) |
@@ -315,6 +315,17 @@ impl JournalState {
             rejected: 0,
             items_seen: 0,
         }
+    }
+
+    /// Whether this is a pending entry that records that the predecessor held
+    /// data: an import from it started, or a rejection a higher revision reopened
+    /// kept its counts. "Nothing" is then not believed, by the walk or a merge.
+    pub(crate) fn is_pending_after_data(self) -> bool {
+        matches!(
+            self,
+            JournalState::Pending { import, rejected, items_seen, .. }
+                if import == ImportFlag::Started || rejected > 0 || items_seen > 0
+        )
     }
 }
 
@@ -953,23 +964,16 @@ fn merge_states(older: JournalState, newer: JournalState) -> JournalState {
         (
             Resolved(r),
             p @ Pending {
-                import,
-                rejected: refused,
-                items_seen: seen,
-                ..
+                items_seen: seen, ..
             },
         )
         | (
             p @ Pending {
-                import,
-                rejected: refused,
-                items_seen: seen,
-                ..
+                items_seen: seen, ..
             },
             Resolved(r),
         ) => {
-            let saw_data = import == ImportFlag::Started || seen > 0 || refused > 0;
-            if saw_data && !r.is_data_bearing() {
+            if !r.is_data_bearing() && p.is_pending_after_data() {
                 p
             } else if let JournalResolution::ImportedWithRejections {
                 rejected,
