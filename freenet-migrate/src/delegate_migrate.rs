@@ -15600,6 +15600,126 @@ mod tests {
         );
     }
 
+    /// A journal that resolved its only predecessor, `e`, as `r`.
+    fn journal_resolved_as(e: DelegateLineageEntry, r: JournalResolution) -> MigrationJournal {
+        let mut j = MigrationJournal::new_pending(&[e]);
+        j.record(&key_of(&e), e.generation, resolved(r));
+        j
+    }
+
+    /// A rejection a higher revision reopened still records that the predecessor
+    /// held data, so another session's resolution saying none of it is in the
+    /// successor does not replace it, in either merge order: the rejected items
+    /// would never be asked for again. Each count is evidence on its own.
+    #[test]
+    fn a_reopened_rejection_outlives_a_non_data_resolution_in_a_merge() {
+        let e = entry(1, 1);
+        let k = key_of(&e);
+        for (policy, non_data) in [
+            (union(), JournalResolution::NoData),
+            (newest(), JournalResolution::NoData),
+            (newest(), JournalResolution::SupersededByAuthoritative),
+        ] {
+            let rev1 = JournalBinding::new(&policy, 1);
+            for (rejected, items_seen) in [(2, 5), (1, 0), (0, 1)] {
+                let rejection = journal_resolved_as(
+                    e,
+                    JournalResolution::ImportedWithRejections {
+                        rejected,
+                        revision: 0,
+                        items_seen,
+                    },
+                );
+                let other = journal_resolved_as(e, non_data);
+                for (mut ours, theirs) in [
+                    (rejection.clone(), other.clone()),
+                    (other.clone(), rejection.clone()),
+                ] {
+                    ours.rebind(&rev1);
+                    ours.merge_stored(&theirs, Some(&rev1));
+                    assert_eq!(
+                        ours.entry(&k).unwrap().state,
+                        JournalState::Pending {
+                            attempts: 0,
+                            import: ImportFlag::None,
+                            rejected,
+                            absent_streak: 0,
+                            items_seen,
+                        },
+                        "{policy:?} {non_data:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The other side of that rule: a pending entry that never saw data yields to a
+    /// resolution saying there is none, in either merge order.
+    #[test]
+    fn a_pending_entry_with_no_counts_yields_to_a_non_data_resolution() {
+        let e = entry(1, 1);
+        let k = key_of(&e);
+        let binding = JournalBinding::new(&newest(), 1);
+        for non_data in [
+            JournalResolution::NoData,
+            JournalResolution::SupersededByAuthoritative,
+        ] {
+            let pending = MigrationJournal::new_pending(&[e]);
+            let other = journal_resolved_as(e, non_data);
+            for (mut ours, theirs) in [
+                (pending.clone(), other.clone()),
+                (other.clone(), pending.clone()),
+            ] {
+                ours.merge_stored(&theirs, Some(&binding));
+                assert_eq!(
+                    ours.entry(&k).unwrap().state,
+                    JournalState::Resolved(non_data)
+                );
+            }
+        }
+    }
+
+    /// The same through a whole walk: this session is answered "nothing" while
+    /// another session's rejection, which this build's higher revision reopens, is
+    /// stored. The migration must not read complete, and a later run imports the
+    /// item that was rejected.
+    #[test]
+    fn an_empty_walk_does_not_erase_a_rejection_stored_by_another_session() {
+        let g1 = entry(1, 1);
+        let lineage = [g1];
+        let k = key_of(&g1);
+        let mut w = InspectingWriter::new(&lineage);
+        w.revision = 1;
+        w.inject_at_first_marker_read = Some(
+            journal_resolved_as(
+                g1,
+                JournalResolution::ImportedWithRejections {
+                    rejected: 1,
+                    revision: 0,
+                    items_seen: 2,
+                },
+            )
+            .encode(),
+        );
+        w.marker_reads_before_inject = lineage.len();
+        let status = w
+            .run(&mut MockIo::default().executable_with(&k, &[]), union())
+            .status
+            .expect("stored");
+        assert!(!status.is_complete(), "{status:?}");
+        assert_eq!(status.rejected_items(), 1);
+        assert_eq!(pending_of(&w.store, &lineage)[0].items_seen, 2);
+        let status = w
+            .run(
+                &mut MockIo::default().executable_with(&k, &[(b"room:a", b"A"), (b"room:x", b"X")]),
+                union(),
+            )
+            .status
+            .expect("stored");
+        assert_eq!(status, JournalStatus::Complete { rejected_items: 0 });
+        assert_eq!(w.store.get_secret(b"room:x").as_deref(), Some(&b"X"[..]));
+    }
+
     fn pol(i: usize) -> SecretSelectionPolicy {
         match i {
             0 => union(),
