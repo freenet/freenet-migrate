@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+* **Fixed: `import_secrets_once` could import an older export after a newer
+  one.** It looked for newer completed imports by listing its own markers, which a
+  node never lists, so on a real node `ImportOutcome::StaleGeneration` was never
+  returned. It now looks up each generation between the export's and
+  `successor_generation` by key, one `has_secret` call apiece, so number
+  generations in sequence rather than by date. No signature change.
+  `migrate_delegate_secrets` and the journaled walk do not use this path.
+* **Docs: `SecretStoreIo` honors a legacy `import_secrets_once` marker for its own
+  generation only**, which is all it ever did on a node. Under the snapshot
+  policies the walk still supersedes every older generation, provided the
+  imported one is in the lineage.
+* `SecretStore::list_secrets` now documents that a node leaves this crate's
+  markers out.
+
 ## freenet-migrate 0.8.0 (2026-10-28)
 
 **Dependency bump only: `freenet-stdlib` 0.8 -> 0.12.** No code change from

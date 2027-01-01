@@ -108,7 +108,9 @@ pub type SecretPair = (Vec<u8>, Vec<u8>);
 /// implementation is used in tests. Keeping the handlers generic over this
 /// trait is what makes them testable off-wasm.
 pub trait SecretStore {
-    /// All secret keys under `prefix` (`b""` = every secret).
+    /// All secret keys under `prefix` (`b""` = every secret), **except** this
+    /// crate's own markers: a node never lists a key under `\0freenet-migrate/`,
+    /// whatever the prefix. Look a marker up by its exact key instead.
     fn list_secrets(&self, prefix: &[u8]) -> Vec<Vec<u8>>;
     /// The value stored under `key`, if any.
     fn get_secret(&self, key: &[u8]) -> Option<Vec<u8>>;
@@ -368,6 +370,11 @@ pub enum ImportOutcome {
 /// (otherwise [`MigrateError::ImplausibleGeneration`]). This bounds the
 /// attacker-controlled `source_generation` (see [`ExportedSecrets`]).
 ///
+/// It also bounds the search for a newer completed import: a node never lists
+/// this crate's markers, so each generation between the two is looked up by key,
+/// one `has_secret` call apiece. Pass the same numbering on every call, and number
+/// generations in sequence (0, 1, 2, ...), not by date or build number.
+///
 /// # Two-phase marker (why ordering matters)
 ///
 /// The marker exists so a stray re-run of the *old* WASM cannot re-import — and
@@ -422,13 +429,13 @@ pub fn import_secrets_once<S: SecretStore + ?Sized>(
 
     // Monotonicity: refuse to import an OLDER generation once a strictly-NEWER
     // one has completed, so a replayed older export cannot roll state back.
-    if let Some(newest) = newest_completed_generation(store) {
-        if newest > generation {
-            return Ok(ImportOutcome::StaleGeneration {
-                attempted: generation,
-                newest_completed: newest,
-            });
-        }
+    if let Some(newest_completed) =
+        newest_completed_between(store, generation, successor_generation)
+    {
+        return Ok(ImportOutcome::StaleGeneration {
+            attempted: generation,
+            newest_completed,
+        });
     }
 
     let w = write_secrets_two_phase(
@@ -758,27 +765,18 @@ pub fn predecessor_migration_had_data<S: SecretStore + ?Sized>(
 }
 
 /// The legacy-marker bridge (P1#3): whether a **generation-keyed**
-/// ([`import_secrets_once`]) migration has already covered `generation` — i.e.
-/// some `done:<gen>` marker exists with `gen >= generation`. Used under
-/// `NewestSnapshotWins`, where a newer legacy snapshot is authoritative and the
-/// conservative seal is correct.
+/// ([`import_secrets_once`]) migration has already imported exactly `generation`.
 ///
 /// The two import APIs must never be mixed on one store (the delegate-key path is
 /// the seam-safe one; see the crate README). This bridge makes the delegate-key
 /// path *defensively* honor a store that a prior generation-keyed migration
 /// already wrote to.
+///
+/// It says nothing about older generations, which the legacy path's monotonicity
+/// **barred** without importing them: Union should still recover those, and under
+/// the snapshot policies the walk supersedes them itself, having read the newer
+/// generation's marker first.
 pub(crate) fn legacy_generation_migrated<S: SecretStore + ?Sized>(
-    store: &S,
-    generation: u32,
-) -> bool {
-    newest_completed_generation(store).is_some_and(|newest| newest >= generation)
-}
-
-/// The legacy-marker bridge under `UnionAllGenerations`: only the **exact**
-/// generation counts as already-migrated. A generation *below* the newest legacy
-/// done marker was **barred** by the legacy path's monotonicity (it was never
-/// imported), so Union should still recover it rather than treat it as done.
-pub(crate) fn legacy_generation_migrated_exact<S: SecretStore + ?Sized>(
     store: &S,
     generation: u32,
 ) -> bool {
@@ -871,21 +869,20 @@ pub(crate) fn done_marker(generation: u32) -> Vec<u8> {
     k
 }
 
-/// The newest generation with a completion marker on this successor, if any.
+/// The newest generation strictly between `older` and `successor` with a
+/// completion marker on this successor, if any.
 ///
-/// Enumerates the reserved completion-marker prefix. Markers are few (one per
-/// migrated generation) and crate-written, so they enumerate fully in practice;
-/// the enumeration cap is not a concern for this handful of keys.
-fn newest_completed_generation<S: SecretStore + ?Sized>(store: &S) -> Option<u32> {
-    store
-        .list_secrets(DONE_PREFIX)
-        .iter()
-        .filter_map(|k| {
-            k.strip_prefix(DONE_PREFIX)
-                .and_then(|rest| std::str::from_utf8(rest).ok())
-                .and_then(|s| s.parse::<u32>().ok())
-        })
-        .max()
+/// Looks each one up by key. [`SecretStore::list_secrets`] cannot find them: a
+/// node leaves the whole [`MARKER_NS`] out of every listing.
+fn newest_completed_between<S: SecretStore + ?Sized>(
+    store: &S,
+    older: u32,
+    successor: u32,
+) -> Option<u32> {
+    (older..successor)
+        .skip(1)
+        .rev()
+        .find(|g| store.has_secret(&done_marker(*g)))
 }
 
 // The swappable transport that reaches into a predecessor delegate's secrets was
@@ -1002,9 +999,11 @@ mod tests {
 
     impl SecretStore for MemStore {
         fn list_secrets(&self, prefix: &[u8]) -> Vec<Vec<u8>> {
+            // As a node does: its marker namespace is never enumerated, whatever
+            // the prefix (freenet-core `SecretsStore::list_secret_keys`).
             self.data
                 .keys()
-                .filter(|k| k.starts_with(prefix))
+                .filter(|k| !k.starts_with(b"\0freenet-migrate/") && k.starts_with(prefix))
                 .cloned()
                 .collect()
         }
@@ -1267,13 +1266,13 @@ mod tests {
             }
         );
         assert!(v2.has_secret(&done_marker(4)));
-        let after_first = v2.list_secrets(b"").len();
+        let after_first = v2.data.len();
 
         // Second import (e.g. a stray old-WASM re-run) writes nothing.
         let second = import_secrets_once(&mut v2, &exported, 5).unwrap();
         assert_eq!(second, ImportOutcome::AlreadyMigrated { generation: 4 });
         assert_eq!(
-            v2.list_secrets(b"").len(),
+            v2.data.len(),
             after_first,
             "re-import must not resurrect or duplicate any data"
         );
@@ -1389,7 +1388,7 @@ mod tests {
             }
         );
         assert!(
-            v2.list_secrets(b"").is_empty(),
+            v2.data.is_empty(),
             "no secret and no marker may be written when phase 1 fails"
         );
 
@@ -1471,7 +1470,7 @@ mod tests {
             }
         ));
         // Nothing was written — no marker to block a real future migration.
-        assert!(v2.list_secrets(b"").is_empty());
+        assert!(v2.data.is_empty());
     }
 
     #[test]
@@ -1505,6 +1504,44 @@ mod tests {
             v2.get_secret(b"k2").is_none(),
             "the stale older export must not write anything"
         );
+    }
+
+    /// The search for a newer completed import covers every generation between the
+    /// export's and the successor's own, names the newest, and stops there.
+    #[test]
+    fn a_stale_export_is_refused_wherever_the_newer_import_sits() {
+        let export = |generation: u32| ExportedSecrets {
+            source_generation: generation,
+            secrets: vec![(format!("k{generation}").into_bytes(), b"v".to_vec())],
+        };
+        for (done, attempted, newest_completed) in [
+            (&[9][..], 0, 9), // just below the successor, oldest export
+            (&[1], 0, 1),     // one above the export
+            (&[3, 7], 2, 7),  // several: the newest is named
+            (&[3, 7], 5, 7),  // between two completed ones
+        ] {
+            let mut v2 = MemStore::default();
+            for g in done {
+                v2.set_secret(&done_marker(*g), b"1");
+            }
+            let before = v2.data.clone();
+            assert_eq!(
+                import_secrets_once(&mut v2, &export(attempted), 10).unwrap(),
+                ImportOutcome::StaleGeneration {
+                    attempted,
+                    newest_completed,
+                }
+            );
+            assert_eq!(v2.data, before, "a refused export writes nothing");
+        }
+        // An OLDER completed import, or one only begun, does not bar a newer export.
+        let mut v2 = MemStore::default();
+        v2.set_secret(&done_marker(3), b"1");
+        v2.set_secret(&wip_marker(8), b"1");
+        assert!(matches!(
+            import_secrets_once(&mut v2, &export(4), 10).unwrap(),
+            ImportOutcome::Imported { generation: 4, .. }
+        ));
     }
 
     #[test]
@@ -1553,12 +1590,12 @@ mod tests {
             }
         );
         assert!(v2.has_secret(&pred_done_marker(&key)));
-        let after_first = v2.list_secrets(b"").len();
+        let after_first = v2.data.len();
 
         let second = import_predecessor_secrets_once(&mut v2, &key, &secrets);
         assert_eq!(second, PredecessorImportOutcome::AlreadyMigrated);
         assert_eq!(
-            v2.list_secrets(b"").len(),
+            v2.data.len(),
             after_first,
             "re-import from the same predecessor must not resurrect or duplicate"
         );
