@@ -2592,14 +2592,10 @@ where
         }
     }
 
-    fn import_started(&self, predecessor: &DelegateKey) -> bool {
-        matches!(
-            self.journal.entry(predecessor).map(|e| e.state),
-            Some(JournalState::Pending {
-                import: crate::journal::ImportFlag::Started,
-                ..
-            })
-        )
+    fn known_data(&self, predecessor: &DelegateKey) -> bool {
+        self.journal
+            .entry(predecessor)
+            .is_some_and(|e| e.state.is_pending_after_data())
     }
 
     fn items_seen(&self, predecessor: &DelegateKey) -> u32 {
@@ -2859,10 +2855,11 @@ pub(crate) trait WalkObserver<W> {
     /// again.
     fn resolved_with_data(&self, predecessor: &DelegateKey) -> Option<JournalResolution>;
 
-    /// Whether an import from `predecessor` is already known to have started,
-    /// though no in-progress marker may say so (the app announced it, or a tab
-    /// died between the journal flag and the marker).
-    fn import_started(&self, predecessor: &DelegateKey) -> bool;
+    /// Whether a journal records that `predecessor` held data, though no marker
+    /// may say so: an import from it started (the app announced it, or a tab died
+    /// between the journal flag and the marker), or a rejection a higher revision
+    /// reopened kept its counts (its marker may be gone).
+    fn known_data(&self, predecessor: &DelegateKey) -> bool;
 
     /// The most items an earlier attempt that started an import from
     /// `predecessor` saw it export (`0` when unknown). An export with fewer is
@@ -2898,7 +2895,7 @@ impl<W> WalkObserver<W> for NoObserver {
         None
     }
 
-    fn import_started(&self, _predecessor: &DelegateKey) -> bool {
+    fn known_data(&self, _predecessor: &DelegateKey) -> bool {
         false
     }
 
@@ -3044,13 +3041,10 @@ where
                     continue;
                 }
             };
-            // A journal may know an import from this predecessor started where no
-            // marker says so. Then a `Done { had_data: false }` seal contradicts it
-            // and is not believed: the predecessor is asked again.
-            let journal_started = observer.import_started(&key);
-            // So is a count the journal kept from an import that saw items (a
-            // rejection a higher revision reopened, whose marker may be gone).
-            let known_data = journal_started || observer.items_seen(&key) > 0;
+            // A journal may know this predecessor held data where no marker says so.
+            // Then a `Done { had_data: false }` seal contradicts it and is not
+            // believed: the predecessor is asked again.
+            let known_data = observer.known_data(&key);
             match marker {
                 Some(MigrationMarker::Done { had_data }) if had_data || !known_data => {
                     if had_data {
@@ -15598,6 +15592,133 @@ mod tests {
             run.report.predecessors[0].exported_nothing_after_data(),
             "{run:?}"
         );
+    }
+
+    /// A journal that resolved its only predecessor, `e`, as `r`.
+    fn journal_resolved_as(e: DelegateLineageEntry, r: JournalResolution) -> MigrationJournal {
+        let mut j = MigrationJournal::new_pending(&[e]);
+        j.record(&key_of(&e), e.generation, resolved(r));
+        j
+    }
+
+    /// A rejection a higher revision reopened still records that the predecessor
+    /// held data, so another session's resolution saying none of it is in the
+    /// successor does not replace it, in either merge order: the rejected items
+    /// would never be asked for again. Each count is evidence on its own.
+    #[test]
+    fn a_reopened_rejection_outlives_a_non_data_resolution_in_a_merge() {
+        let e = entry(1, 1);
+        let k = key_of(&e);
+        for (policy, non_data) in [
+            (union(), JournalResolution::NoData),
+            (newest(), JournalResolution::NoData),
+            (newest(), JournalResolution::SupersededByAuthoritative),
+        ] {
+            let rev1 = JournalBinding::new(&policy, 1);
+            for (rejected, items_seen) in [(2, 5), (1, 0), (0, 1)] {
+                let rejection = journal_resolved_as(
+                    e,
+                    JournalResolution::ImportedWithRejections {
+                        rejected,
+                        revision: 0,
+                        items_seen,
+                    },
+                );
+                let other = journal_resolved_as(e, non_data);
+                for (mut ours, theirs) in [
+                    (rejection.clone(), other.clone()),
+                    (other.clone(), rejection.clone()),
+                ] {
+                    ours.rebind(&rev1);
+                    ours.merge_stored(&theirs, Some(&rev1));
+                    assert_eq!(
+                        ours.entry(&k).unwrap().state,
+                        JournalState::Pending {
+                            attempts: 0,
+                            import: ImportFlag::None,
+                            rejected,
+                            absent_streak: 0,
+                            items_seen,
+                        },
+                        "{policy:?} {non_data:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The other side of that rule: a pending entry that never saw data yields to a
+    /// resolution saying there is none, in either merge order.
+    #[test]
+    fn a_pending_entry_with_no_counts_yields_to_a_non_data_resolution() {
+        let e = entry(1, 1);
+        let k = key_of(&e);
+        let binding = JournalBinding::new(&newest(), 1);
+        for non_data in [
+            JournalResolution::NoData,
+            JournalResolution::SupersededByAuthoritative,
+        ] {
+            let pending = MigrationJournal::new_pending(&[e]);
+            let other = journal_resolved_as(e, non_data);
+            for (mut ours, theirs) in [
+                (pending.clone(), other.clone()),
+                (other.clone(), pending.clone()),
+            ] {
+                ours.merge_stored(&theirs, Some(&binding));
+                assert_eq!(
+                    ours.entry(&k).unwrap().state,
+                    JournalState::Resolved(non_data)
+                );
+            }
+        }
+    }
+
+    /// The same through a whole walk: this session is answered "nothing" while
+    /// another session's rejection, which this build's higher revision reopens, is
+    /// stored. The migration must not read complete, and a later run asks again
+    /// (past the empty seal this one left) and imports the item that was rejected.
+    /// The rejection count alone is enough, for the walk as for the merge.
+    #[test]
+    fn an_empty_walk_does_not_erase_a_rejection_stored_by_another_session() {
+        for items_seen in [2, 0] {
+            an_empty_walk_keeps_a_rejection_that_saw(items_seen);
+        }
+    }
+
+    fn an_empty_walk_keeps_a_rejection_that_saw(items_seen: u32) {
+        let g1 = entry(1, 1);
+        let lineage = [g1];
+        let k = key_of(&g1);
+        let mut w = InspectingWriter::new(&lineage);
+        w.revision = 1;
+        w.inject_at_first_marker_read = Some(
+            journal_resolved_as(
+                g1,
+                JournalResolution::ImportedWithRejections {
+                    rejected: 1,
+                    revision: 0,
+                    items_seen,
+                },
+            )
+            .encode(),
+        );
+        w.marker_reads_before_inject = lineage.len();
+        let status = w
+            .run(&mut MockIo::default().executable_with(&k, &[]), union())
+            .status
+            .expect("stored");
+        assert!(!status.is_complete(), "{status:?}");
+        assert_eq!(status.rejected_items(), 1);
+        assert_eq!(pending_of(&w.store, &lineage)[0].items_seen, items_seen);
+        let status = w
+            .run(
+                &mut MockIo::default().executable_with(&k, &[(b"room:a", b"A"), (b"room:x", b"X")]),
+                union(),
+            )
+            .status
+            .expect("stored");
+        assert_eq!(status, JournalStatus::Complete { rejected_items: 0 });
+        assert_eq!(w.store.get_secret(b"room:x").as_deref(), Some(&b"X"[..]));
     }
 
     fn pol(i: usize) -> SecretSelectionPolicy {
